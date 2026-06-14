@@ -12,9 +12,11 @@
 # 结构: 配置 → 环境 → 引擎层(通用 wine 配置) → 游戏层(战网+炉石) → 命令分发
 #
 # 用法:
-#   ./install.sh          安装战网(创建 prefix + DXVK + 配置 + 跑安装器)
-#   ./install.sh run      启动战网客户端(登录国服账号、装炉石都在这里)
-#   ./install.sh hs       装好炉石后,直接拉起炉石(绕过战网界面)
+#   ./install.sh              安装战网(创建 prefix + DXVK + 配置 + 跑安装器)
+#   ./install.sh run          启动战网客户端(登录国服账号、装炉石都在这里)
+#   ./install.sh hs           装好炉石后,直接拉起炉石(绕过战网界面)
+#   ./install.sh box-install  装网易炉石盒子(同 prefix, 跟战网共存)
+#   ./install.sh box          启动盒子
 # ==================================================================
 set -euo pipefail
 
@@ -22,6 +24,11 @@ set -euo pipefail
 GAMEDIR="${GAMEDIR:-$HOME/hearthstone-cn/prefix}"   # wine prefix(战网+炉石都装这)
 RUNNER="${RUNNER:-$HOME/.local/share/lutris/runners/wine/wine-tkg-ntsync-10.13-wow64-x86_64}"
 PROXY="${PROXY:-http://127.0.0.1:7890}"             # 代理:仅 github 组件下载用;国服 CDN 直连
+# 单 wine 虚拟桌面: 所有 wine 应用 (战网/炉石/盒子) 跑在同一个 explorer 桌面里。
+# 对 niri 是一个 wayland 表面, 对 wine 内部是完整 Windows 桌面, SetWindowPos/HWND_TOPMOST
+# 按 Win32 语义走, 盒子的 in-game overlay 才能正常压到炉石窗口上。
+DESKTOP_NAME="${DESKTOP_NAME:-hs}"
+DESKTOP_SIZE="${DESKTOP_SIZE:-2560x1440}"
 # ==================================
 
 export WINEPREFIX="$GAMEDIR"
@@ -39,9 +46,17 @@ export STAGING_SHARED_MEMORY=1
 export WINEDEBUG="${WINEDEBUG:-fixme-all}"          # 少刷日志
 
 BNET_EXE='C:\Program Files (x86)\Battle.net\Battle.net.exe'
+BOX_EXE='C:\Program Files (x86)\炉石传说盒子\HSAng.exe'
+BOX_DIR_WIN='C:\Program Files (x86)\炉石传说盒子'
 
 die() { echo "错误: $*" >&2; exit 1; }
 [ -x "$WINE" ] || die "找不到 wine runner: $WINE"
+
+# 进虚拟桌面跑 wine 程序。第一次调用建桌面, 后续相同 DESKTOP_NAME 自动加入同一个桌面。
+# 用法: wine_in_desktop <win-exe-or-cmd> [args...]
+wine_in_desktop() {
+    "$WINE" explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" "$@"
+}
 
 # 幂等保证: 开跑前清掉本 prefix 残留的 wine 进程。各步用 `wineserver -w` 等 wine 操作收尾,
 # 而上次运行(或只关了窗口、没退干净的战网)留下的常驻 wineserver 会让它死等。先清零 =
@@ -178,32 +193,61 @@ cmd_run() {
     reset_wine
     ensure_tray
     browser_wrapper
-    echo ">>> 启动国服战网 (登录账号 / 安装炉石都在这里)..."
-    "$WINE" "$BNET_EXE" &
-    "$WINESERVER" -w
+    echo ">>> 启动国服战网 (登录账号 / 安装炉石都在这里) → 桌面 $DESKTOP_NAME..."
+    wine_in_desktop "$BNET_EXE" &
 }
 
 cmd_hs() {
-    reset_wine
     ensure_tray
     browser_wrapper
-    echo ">>> 直接拉起炉石 (WTCG)..."
-    "$WINE" "$BNET_EXE" --exec="launch WTCG" &
-    "$WINESERVER" -w
+    echo ">>> 直接拉起炉石 (WTCG) → 桌面 $DESKTOP_NAME..."
+    # 战网在桌面里跑着才有 single-instance 路由; 没跑就顺带把战网起起来
+    wine_in_desktop "$BNET_EXE" --exec="launch WTCG" &
 }
 
 cmd_show() {
-    # 召回/启动战网窗口: 不 reset(保留登录态), 战网单实例会 show 现有窗口或新启动。
-    # 供托盘 tray.py 的"打开/召回战网"调用。
+    # 召回/启动战网: 不 reset(保留登录态), 战网单实例会 show 现有窗口或新启动到桌面。
     browser_wrapper
-    echo ">>> 召回/启动战网窗口..."
-    "$WINE" "$BNET_EXE" &
+    echo ">>> 召回/启动战网窗口 → 桌面 $DESKTOP_NAME..."
+    wine_in_desktop "$BNET_EXE" &
+}
+
+# 网易炉石盒子: 渠道 pchz9 是 lushi.163.com SPA 写死的默认 channel。
+# 不调 reset_wine, 也不 wineserver -w: 战网/炉石可能在跑, -w 会无限等它们退出。
+# `wine HSAng_setup.exe` 自身就阻塞到安装器主进程退出, 已经足够。
+cmd_box_install() {
+    echo ">>> 下载炉石盒子安装器 (channel=pchz9, 走 302 到 netease CDN)..."
+    local box_setup="$GAMEDIR/HSAng_setup.exe"
+    [ -f "$box_setup" ] || curl -fL -o "$box_setup" \
+        'https://hs-api.lushi.163.com/setup/pchz9/hsa_setup.exe'
+    local size; size=$(stat -c%s "$box_setup")
+    echo "    包大小: $((size/1024/1024)) MB"
+    [ "$size" -gt 100000000 ] || die "包过小,下载可能不完整: $box_setup"
+    file "$box_setup" | grep -q 'PE32' || die "不是 PE 可执行文件: $box_setup"
+
+    echo ">>> 跑盒子安装器 (默认路径即可, 一路下一步)..."
+    "$WINE" "$box_setup"
+    echo
+    echo "✓ 盒子安装器已退出。用 $0 box 拉起。"
+}
+
+# 启动盒子 → 同一虚拟桌面。
+# QT_QPA_PLATFORM_PLUGIN_PATH 必须显式给: explorer 子进程的 CWD 不在盒子目录, Qt 找不到
+# 旁边的 platforms\qwindows.dll, 默认会弹 "could not find or load the Qt platform plugin 'windows'".
+cmd_box() {
+    ensure_tray
+    browser_wrapper
+    echo ">>> 启动炉石盒子 → 桌面 $DESKTOP_NAME..."
+    QT_QPA_PLATFORM_PLUGIN_PATH="$BOX_DIR_WIN\\platforms" \
+        wine_in_desktop "$BOX_EXE" &
 }
 
 case "${1:-install}" in
-    install|"") cmd_install ;;
-    run)        cmd_run ;;
-    hs)         cmd_hs ;;
-    show)       cmd_show ;;
-    *)          die "未知命令: $1 (可用: install | run | hs | show)" ;;
+    install|"")  cmd_install ;;
+    run)         cmd_run ;;
+    hs)          cmd_hs ;;
+    show)        cmd_show ;;
+    box-install) cmd_box_install ;;
+    box)         cmd_box ;;
+    *)           die "未知命令: $1 (可用: install | run | hs | show | box-install | box)" ;;
 esac
